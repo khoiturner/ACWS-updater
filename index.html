@@ -156,8 +156,11 @@ code { font: 12.5px var(--mono); background: var(--surface-2); border: 1px solid
 
   <section id="connect-card">
     <h2>1 &middot; Connection</h2>
-    <p class="note" id="conn-note">Power the unit, then connect. The device advertises the Nordic UART
-    Service as <code>ACWS-G3</code>.</p>
+    <p class="note" id="conn-note">Power the unit, then connect. Pick it by the name on its
+    label, such as <code>ACWS-BLE v3.0 #12</code> &mdash; with several units nearby, the number is how you
+    tell them apart.</p>
+    <p class="note" id="unit-info" hidden></p>
+    <p class="note banner" id="unit-warn" hidden></p>
     <div class="row">
       <button class="primary" id="btn-connect">Connect</button>
       <button id="btn-disconnect" disabled>Disconnect</button>
@@ -178,6 +181,9 @@ code { font: 12.5px var(--mono); background: var(--surface-2); border: 1px solid
     <div class="bar"><div id="bar"></div></div>
     <p class="phase" id="phase">Idle</p>
     <button class="primary wide" id="btn-program" disabled>Erase, program and verify</button>
+    <button class="wide" id="btn-reprog" disabled style="margin-top:8px">Program again from the copy on the unit</button>
+    <p class="note" id="reprog-note" style="margin-top:8px">The unit keeps the last file it received. If programming or
+    verifying fails, program again from that copy instead of sending the file a second time.</p>
   </section>
 
   <section class="needs-ble">
@@ -227,9 +233,12 @@ const CFG_BASE_BYTES = 0xf80004 * 2;
 const CFG_COUNT = 8;
 const ROW_FILE_BYTES = 512;          // 128 instructions x 4 bytes
 const CHUNK = 180;                   // fits the 185-byte MTU iOS/Android negotiate
+const MAX_BLOCK = 2048;              // one CRC-checked block (firmware limit)
+const WRITE_SIZES = [180, 100, 60, 20];   // fallbacks for stacks that cannot carry 180 bytes
+const BLOCK_TRIES = 30;              // consecutive failures on one block before giving up
 const EST_RATE = 14000;              // bytes/s, write-with-response over BLE
 
-const PAGE_VERSION = "updater 1.0 (2026-11-07)";   // quote this when reporting a problem
+const PAGE_VERSION = "updater 1.3 (2026-12-15)";   // quote this when reporting a problem
 
 const $ = (id) => document.getElementById(id);
 const enc = new TextEncoder();
@@ -237,6 +246,9 @@ const enc = new TextEncoder();
 let dev = null, rxChar = null, txChar = null;
 let connected = false, busy = false;
 let fileBytes = null, fileName = "";
+// What the connected unit told us about itself: ESP32 firmware version and build
+// date, and whether it is holding a file from an earlier transfer.
+let unit = { fw: null, date: null, image: null };
 // Notification lines plus a read cursor. A cursor (rather than clearing the
 // array on every match) keeps lines that arrive in the same polling window as
 // the one being waited for - otherwise a quick "Done in" right behind "Loaded"
@@ -269,6 +281,7 @@ function refreshButtons() {
   for (const id of ["btn-id", "btn-verify", "btn-info", "btn-run", "btn-erase", "btn-send"]) $(id).disabled = !live;
   $("tx").disabled = !live;
   $("btn-program").disabled = !live || !fileBytes || !fileBytes.length;
+  $("btn-reprog").disabled = !live || !unit.image;
   $("btn-connect").disabled = connected || busy;
   $("btn-disconnect").disabled = !connected || busy;
 }
@@ -281,12 +294,165 @@ function onNotify(ev) {
   while ((i = lineBuf.indexOf("\n")) >= 0) {
     const line = lineBuf.slice(0, i).replace(/\r$/, "");
     lineBuf = lineBuf.slice(i + 1);
+    // Block acknowledgements are protocol, not conversation: route them to
+    // the transfer loop and keep them out of the console.
+    if (line.startsWith("$ok ") || line.startsWith("$nak ")) {
+      acks.push(line);
+      if (ackWake) ackWake();
+      continue;
+    }
+    if (line.includes("LOAD FAILED")) { acks.push(line); if (ackWake) ackWake(); }
     lines.push(line);
     if (lines.length > 600) { const drop = lines.length - 200; lines.splice(0, drop); readIdx = Math.max(0, readIdx - drop); }
     const cls = /FAIL|FAILED|No response|Unexpected|overrun|incomplete/.test(line) ? "r"
               : /Verify OK|Done in|Chip erased|Loaded|Unlocked/.test(line) ? "g" : null;
     putLine(line, cls);
   }
+}
+
+// ---------- checked block transfer ----------
+let acks = [], ackWake = null;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(bytes) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+// Wait for the unit to report how much of the file it holds. Resolves with
+// the new byte count once it is past `off`, or "nak" / "timeout". Replies are
+// by position, not block number, because after a lost acknowledgement the
+// resend may be a different size and only the byte count stays unambiguous.
+// Throws if the unit abandoned the transfer.
+function waitAck(off, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let timer = null;
+    const done = (fn, v) => { clearTimeout(timer); ackWake = null; fn(v); };
+    const check = () => {
+      for (const a of acks) {
+        if (a.includes("LOAD FAILED")) return done(reject, new Error(a));
+        if (a.startsWith("$ok ")) { const at = parseInt(a.slice(4), 10); if (at > off) return done(resolve, at); }
+      }
+      if (acks.some((a) => a.startsWith("$nak "))) return done(resolve, "nak");
+    };
+    timer = setTimeout(() => done(resolve, "timeout"), timeoutMs);
+    ackWake = check;
+    check();
+  });
+}
+
+// One GATT write, retried: budget tablets drop the odd write with a generic
+// error that succeeds a moment later.
+async function writeChunk(bytes) {
+  for (let attempt = 1; ; attempt++) {
+    if (!connected) throw new Error("disconnected during transfer - nothing was written to the PIC");
+    try { await rxChar.writeValueWithResponse(bytes); return; }
+    catch (e) {
+      if (attempt >= 3) throw e;
+      await sleep(150);
+    }
+  }
+}
+
+// Send the file as CRC-checked blocks, resending any the unit rejects or
+// never acknowledges. Returns {blocks, resent, chunk}.
+async function sendBlocks(data, blockMax, onProgress) {
+  try {
+    return await sendBlocksInner(data, blockMax, onProgress);
+  } catch (e) {
+    // Tell the unit we have stopped, or it waits a minute for blocks that are
+    // not coming and treats everything typed meanwhile as transfer data.
+    if (connected && !/LOAD FAILED/.test(e.message)) {
+      try { await rxChar.writeValueWithResponse(enc.encode("\n$$X\n")); } catch (e2) { /* link is gone */ }
+    }
+    throw e;
+  }
+}
+
+async function sendBlocksInner(data, blockMax, onProgress) {
+  // Two things can be wrong with a link, and they need opposite cures:
+  //  - it loses or mangles the odd write  -> fewer writes per block (smaller blocks)
+  //  - it cannot carry a large write      -> smaller writes
+  // So shrink the block first. Only when a block that fits in a single write
+  // still fails eight times running is the write size itself to blame - a
+  // random-loss link almost never does that, and guessing wrong is expensive.
+  const top = Math.min(MAX_BLOCK, blockMax);
+  const minBlock = (w) => Math.max(w - 28, 64);          // 28 bytes of header share the first write
+  let wIdx = 0, blockLen = top;
+  let blocks = 0, off = 0, resent = 0, streak = 0, clean = 0, needClean = 16, probing = false, slowed = false;
+
+  while (off < data.length) {
+    const write = WRITE_SIZES[wIdx];
+    const payload = data.subarray(off, Math.min(off + blockLen, data.length));
+    // The leading newline ends any half-line left over from a spoiled block,
+    // so this header always starts on a line of its own.
+    const head = enc.encode(`\n$$B ${off} ${payload.length} ${crc32(payload).toString(16)}\n`);
+    const frame = new Uint8Array(head.length + payload.length);
+    frame.set(head); frame.set(payload, head.length);
+
+    acks = [];
+    let verdict = "write error";
+    try {
+      for (let o = 0; o < frame.length; o += write) await writeChunk(frame.subarray(o, o + write));
+      verdict = await waitAck(off, 3000);
+    } catch (e) {
+      if (!connected || /LOAD FAILED/.test(e.message)) throw e;
+    }
+
+    if (typeof verdict === "number") {
+      off = Math.min(verdict, data.length);               // carry on from wherever the unit says it is
+      blocks++; streak = 0; probing = false;
+      // A burst of interference should not condemn the rest of the file to
+      // small blocks: after a clean run, try a bigger one again.
+      if (++clean >= needClean && blockLen < top) { blockLen = Math.min(top, blockLen * 2); clean = 0; probing = true; }
+      onProgress(off, resent, write, blockLen);
+      continue;
+    }
+
+    // Not stored: send from the same position again.
+    resent++; streak++; clean = 0;
+    if (streak >= BLOCK_TRIES)
+      throw new Error(`could not get a block through after ${BLOCK_TRIES} tries (${verdict}), ` +
+                      `${Math.round(100 * off / data.length)}% of the way in. ` +
+                      "This device's Bluetooth cannot hold the link - move closer, or use another phone.");
+    const floor = minBlock(write);
+    if (probing) {                                        // the bigger block was a mistake: back off, and
+      blockLen = Math.max(floor, Math.floor(blockLen / 2));  // wait longer before trying it again
+      needClean = Math.min(needClean * 2, 256); probing = false;
+    } else if (blockLen > floor) {
+      if (streak % 2 === 0) blockLen = Math.max(floor, Math.floor(blockLen / 4));
+    } else if (streak >= 8 && wIdx < WRITE_SIZES.length - 1) {
+      wIdx++; streak = 0;
+      blockLen = minBlock(WRITE_SIZES[wIdx]);
+      putLine(`this device cannot carry ${write}-byte writes - using ${WRITE_SIZES[wIdx]}`, "r");
+    }
+    if (!slowed && blockLen < top) { slowed = true; putLine("link is dropping data - sending smaller blocks", "r"); }
+    await sleep(300);
+  }
+
+  // Close the file. The end marker can be lost like anything else.
+  for (let attempt = 1; ; attempt++) {
+    acks = [];
+    resetCursor();
+    await writeChunk(enc.encode(`\n$$E ${data.length}\n`));
+    try {
+      await waitFor(["Loaded"], ["LOAD FAILED"], 8000);
+      break;
+    } catch (e) {
+      if (/LOAD FAILED/.test(e.message) || attempt >= 3) throw e;
+    }
+  }
+  return { blocks, resent, slowed };
 }
 
 // Ignore anything the device said before this point.
@@ -316,6 +482,42 @@ async function sendLine(text) {
   putLine("> " + text, "cmd");
 }
 
+// ---------- what is this unit running? ----------
+function versionBefore(v, major, minor) {
+  const p = String(v).split(".").map((n) => parseInt(n, 10) || 0);
+  return p[0] < major || (p[0] === major && (p[1] || 0) < minor);
+}
+
+function showUnitInfo() {
+  const info = $("unit-info"), warn = $("unit-warn");
+  if (!connected) { info.hidden = true; warn.hidden = true; return; }
+  const fw = unit.fw ? `ESP32 firmware v${unit.fw}` + (unit.date ? `, built ${unit.date}` : " (no build date reported)")
+                     : "ESP32 firmware version not reported";
+  info.textContent = fw + " · " + (unit.image ? `file on the unit: ${unit.image}` : "no file stored on the unit");
+  info.hidden = false;
+  if (unit.fw && versionBefore(unit.fw, 3, 1)) {
+    warn.textContent = `This unit's ESP32 firmware (v${unit.fw}) is older than v3.1, so a file sent to it is not ` +
+      "checked or resent. On a tablet with weak Bluetooth the transfer can fail with a HEX error. " +
+      "Flash the ESP32 with v3.1 or later.";
+    warn.hidden = false;
+  } else warn.hidden = true;
+}
+
+// Ask the unit ("$$info") and read the answer. Call with `busy` already set.
+async function readUnitInfo() {
+  const from = lines.length;
+  resetCursor();
+  await sendLine("$$info");
+  try { await waitFor(["Free heap"], [], 5000); } catch (e) { /* very old firmware: take what came */ }
+  for (const line of lines.slice(from)) {
+    let m = line.match(/programmer v([\d.]+)(?: \((\d{4}-\d\d-\d\d)\))?/);
+    if (m) { unit.fw = m[1]; unit.date = m[2] || null; }
+    m = line.match(/^Stored image: (.+)$/);
+    if (m) unit.image = /^none/.test(m[1]) ? null : m[1];
+  }
+  showUnitInfo();
+}
+
 // ---------- connect ----------
 async function connect() {
   try {
@@ -335,6 +537,8 @@ async function connect() {
     setState("Connected", "on");
     $("conn-note").textContent = "Connected to " + (dev.name || "device") +
       ". The PIC24 debug port is bridged below.";
+    unit = { fw: null, date: null, image: null };
+    await readUnitInfo();
   } catch (e) {
     const msg = /User cancelled|cancelled/i.test(e.message) ? "No device picked." : e.message;
     putLine("connect failed: " + msg, "r");
@@ -351,6 +555,8 @@ function onDisconnected() {
   setState("Disconnected");
   putLine("device disconnected", "r");
   setPhase("Idle");
+  unit = { fw: null, date: null, image: null };
+  showUnitInfo();
   $("conn-note").textContent = "Power the unit, then connect.";
   refreshButtons();
 }
@@ -458,28 +664,55 @@ async function program() {
   busy = true; refreshButtons();
   setBar(0);
   setState("Updating", "busy");
+  let stored = false, checked = false;         // how far we got, for the failure message
   try {
     resetCursor();
     setPhase("Asking the unit to accept a file…");
-    await sendLine("$$update");
-    await waitFor(["Send the HEX file now"], ["Busy", "PIN required"], 15000);
-
     const total = fileBytes.length;
     const t0 = Date.now();
-    for (let off = 0; off < total; off += CHUNK) {
-      await rxChar.writeValueWithResponse(fileBytes.subarray(off, Math.min(off + CHUNK, total)));
-      const sent = Math.min(off + CHUNK, total);
+    const showProgress = (sent, resent, chunk) => {
       const el = (Date.now() - t0) / 1000;
-      setBar(sent / total);
-      const rate = sent / el;
+      const rate = el > 0 ? sent / el : 0;
       const left = rate > 0 ? (total - sent) / rate : 0;
+      setBar(sent / total);
       setPhase(`Sending ${fileName} — ${Math.round(100 * sent / total)}%, ` +
-               `${(rate / 1024).toFixed(1)} kB/s, ${fmtDuration(left)} left`);
-      if (!connected) throw new Error("disconnected during transfer - nothing was written to the PIC");
-    }
-    setPhase("File sent, waiting for the unit to check it…");
-    await waitFor(["Loaded"], ["LOAD FAILED", "incomplete", "overrun"], 30000);
+               `${(rate / 1024).toFixed(1)} kB/s, ${fmtDuration(left)} left` +
+               (resent ? ` · ${resent} resent` : "") + (chunk && chunk !== CHUNK ? ` · ${chunk}-byte writes` : ""));
+    };
 
+    let blockMax = 0;
+    await sendLine("$$xupdate");
+    try {
+      await waitFor(["$ready"], ["Unknown command", "Busy", "PIN required"], 15000);
+      const ready = lines.slice().reverse().find((l) => l.startsWith("$ready"));
+      blockMax = parseInt((ready || "").split(" ")[1], 10) || 2048;
+    } catch (e) {
+      if (!/Unknown command/.test(e.message)) throw e;
+    }
+
+    unit.image = null; showUnitInfo();           // a new transfer replaces whatever the unit held
+    if (blockMax) {
+      checked = true;
+      const r = await sendBlocks(fileBytes, blockMax, showProgress);
+      putLine(`sent ${r.blocks} blocks, ${r.resent} resent` +
+              (r.slowed ? " - this device's Bluetooth is marginal" : ""), r.resent ? null : "g");
+    } else {
+      // Firmware older than v3.1: no block mode, so send the raw stream.
+      putLine("this unit's firmware has no checked transfer - sending unchecked", "r");
+      resetCursor();
+      await sendLine("$$update");
+      await waitFor(["Send the HEX file now"], ["Busy", "PIN required"], 15000);
+      for (let off = 0; off < total; off += CHUNK) {
+        await rxChar.writeValueWithResponse(fileBytes.subarray(off, Math.min(off + CHUNK, total)));
+        showProgress(Math.min(off + CHUNK, total), 0, CHUNK);
+        if (!connected) throw new Error("disconnected during transfer - nothing was written to the PIC");
+      }
+      setPhase("File sent, waiting for the unit to check it…");
+      await waitFor(["Loaded"], ["LOAD FAILED", "incomplete", "overrun"], 30000);
+    }
+
+    stored = true;
+    unit.image = fileName + " (just sent)"; showUnitInfo();
     setPhase("Erasing and programming…");
     setBar(1);
     await waitFor(["Done in"], ["FAILED", "No response", "Unexpected device ID"], 600000,
@@ -488,11 +721,51 @@ async function program() {
     setState("Connected", "on");
   } catch (e) {
     putLine("! " + e.message, "r");
-    setPhase("Update failed: " + e.message);
+    if (stored)
+      setPhase("Programming failed: " + e.message + " — the file arrived intact and is still on the unit. " +
+               "Use “Program again from the copy on the unit”; there is no need to send it again.");
+    else if (!checked && /LOAD FAILED/.test(e.message))
+      setPhase("Transfer failed: " + e.message + " — this unit's ESP32 firmware does not check or resend data. " +
+               "Flash it with v3.1 or later, then try again.");
+    else
+      setPhase("Transfer failed: " + e.message);
     setState("Error", "err");
   } finally {
     busy = false; refreshButtons();
   }
+}
+
+// Erase, program and verify from the file the unit already holds.
+async function reprogram() {
+  if (!connected || busy || !unit.image) return;
+  busy = true; refreshButtons();
+  setBar(1);
+  setState("Programming", "busy");
+  try {
+    resetCursor();
+    setPhase("Programming from the copy on the unit…");
+    await sendLine("$$prog");
+    await waitFor(["Done in"], ["FAILED", "No response", "Unexpected device ID", "No image stored", "Busy", "PIN required"],
+                  600000, (ms) => setPhase(`Erasing, programming and verifying from the unit's copy… ${Math.round(ms / 1000)} s`));
+    setPhase("Programming complete — the PIC is running the firmware that was stored on the unit");
+    setState("Connected", "on");
+  } catch (e) {
+    putLine("! " + e.message, "r");
+    if (/No image stored/.test(e.message)) { unit.image = null; showUnitInfo(); }
+    setPhase("Programming failed: " + e.message + (unit.image ? " — the file is still on the unit, so you can try again." : ""));
+    setState("Error", "err");
+  } finally {
+    busy = false; refreshButtons();
+  }
+}
+
+// The Info button: show the unit's own report and refresh what the page knows.
+async function info() {
+  if (!connected || busy) return;
+  busy = true; refreshButtons();
+  try { await readUnitInfo(); setPhase("Info read from the unit"); }
+  catch (e) { putLine("! " + e.message, "r"); }
+  finally { busy = false; refreshButtons(); }
 }
 
 // ---------- wiring ----------
@@ -500,9 +773,10 @@ $("btn-connect").addEventListener("click", connect);
 $("btn-disconnect").addEventListener("click", disconnect);
 $("file").addEventListener("change", onFile);
 $("btn-program").addEventListener("click", program);
+$("btn-reprog").addEventListener("click", reprogram);
 $("btn-id").addEventListener("click", () => runCommand("$$id", "Reading ID", ["Done in", "FAILED"], ["No response"], 30000));
 $("btn-verify").addEventListener("click", () => runCommand("$$verify", "Verifying", ["Done in"], ["FAILED", "No response"], 600000));
-$("btn-info").addEventListener("click", () => runCommand("$$info", "Info", ["Free heap"], [], 10000));
+$("btn-info").addEventListener("click", info);
 $("btn-run").addEventListener("click", () => runCommand("$$run", "Releasing", ["released"], [], 10000));
 
 $("btn-erase").addEventListener("click", () => { $("erase-confirm").hidden = false; });
